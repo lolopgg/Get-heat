@@ -144,15 +144,28 @@ def npmi(n, a, b, ab):
     if ab == n: return 1.0
     return max(0.0, math.log(ab * n / (a * b)) / -math.log(ab / n))
 
+def today_fraction(index):
+    """最後一天若是今天，回傳已經過的比例（最低 0.25，避免清晨暴衝）"""
+    now = dt.datetime.now(TW)
+    if index[-1].date() != now.date(): return 1.0
+    return max(0.25, (now.hour * 60 + now.minute) / 1440)
+
+def full_day(counts):
+    """把今天的篇數換算成全天"""
+    counts = counts.astype(float)
+    counts.iloc[-1] /= today_fraction(counts.index)
+    return counts
+
 def day_weights(docs, index):
     """週末、指定休市日、或 PTT 發文量不到中位數一半的日子降權"""
-    n = docs[docs.src == "ptt"].groupby("day").size().reindex(index)
+    n = full_day(docs[docs.src == "ptt"].groupby("day").size().reindex(index))
     off = (index.dayofweek >= 5) | index.strftime("%Y-%m-%d").isin(HOLIDAYS) | (n < n.median() * 0.5).to_numpy()
     return pd.Series(1.0, index=index).mask(off, HOLIDAY_W)
 
 def ratio(series, w):
     """近3天加權平均 ÷ 之前加權平均；近期多為假日時，結果往 1 收斂"""
     wv = w.where(series.notna())
+    wv.iloc[-1] *= today_fraction(series.index)  # 今天資料較少，影響力按比例
     mean = lambda x, n, mp: (x * wv).rolling(n, min_periods=mp).sum() / wv.rolling(n, min_periods=mp).sum()
     recent = mean(series, RECENT, RECENT)
     base = mean(series, DAYS - RECENT, 14).shift(RECENT)
@@ -236,10 +249,12 @@ def analyze(docs, index, trend_fn=trends, cache=None):
             m = docs.src == src
             if not m.any(): continue
             have = index.isin(docs[m].day)  # 整天沒資料＝抓取缺漏
-            parts = [ratio(docs[m & h].groupby("day").size().reindex(index, fill_value=0).where(have), weights) * w for _, w, h in terms]
+            parts = [ratio(full_day(docs[m & h].groupby("day").size().reindex(index, fill_value=0).where(have)), weights) * w for _, w, h in terms]
             heat[src] = sum(parts) / sum(w for _, w, _ in terms)
         if tr is not None and seeds[0] in tr:
-            heat["trends"] = ratio(tr[seeds[0]], weights)
+            t = tr[seeds[0]].astype(float)
+            if today_fraction(index) < 1: t.iloc[-1] = float("nan")  # Trends 今天尚不完整
+            heat["trends"] = ratio(t, weights).ffill(limit=1)
         total = (sum(v.fillna(0) * SOURCE_W[s] for s, v in heat.items())
                  / sum(v.notna() * SOURCE_W[s] for s, v in heat.items()))
         series[theme] = total
@@ -268,7 +283,7 @@ select option{color:#000}#tq,#q{width:100%;box-sizing:border-box;margin:10px 0 4
 .bar{height:8px;background:var(--line)}.bar i{display:block;height:100%;background:var(--cool)}
 .熱門 .bar i{background:var(--hot)}.升溫 .bar i{background:var(--warm)}.熱門 b:last-child{color:var(--hot)}
 .more{padding:4px 0 6px 40px;font-size:13px}li{margin:8px 0}ul{padding-left:18px}#map th:first-child{position:sticky;left:0;background:var(--bg);text-align:left}
-</style><h2>台股題材熱度 <small>__END__</small></h2>
+</style><h2>台股題材熱度 <small id="time"></small></h2>
 <nav role="tablist"><button id="t0">排行</button><button id="t1">走勢</button><button id="t2">查找</button><button id="t3">收藏</button></nav>
 <section id="p0"><input id="tq" placeholder="查找題材或關係詞"><label><input type="checkbox" id="only">只看標記</label>
 <small>　倍數＝近期討論量 ÷ 平常，點一列看詳情</small><div id="cards"></div></section>
@@ -333,6 +348,7 @@ $("csv").onclick=()=>{const names=D.summary.map(r=>r["題材"]),rows=[["日期",
  const a=el("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.join(",")).join("\\n")],{type:"text/csv"}));a.download="heat_history.csv";a.click()};
 D.new.forEach(([w,c,r])=>{const b=el("button",w+" "+r+"倍("+c+")");b.onclick=()=>{theme="";$("q").value=w;theme="";cards();find();tab(2)};const k=el("button","☆");k.onclick=()=>{if(!words.includes(w))toggle(words,"words",w);cards()};$("new").append(b,k," ")});
 ["q","src","days"].forEach(i=>$(i).oninput=find);function tab(n){for(let i=0;i<4;i++){$("p"+i).hidden=i!==n;$("t"+i).ariaSelected=String(i===n)}}
+$("time").textContent="更新 "+D.time;
 for(let i=0;i<4;i++)$("t"+i).onclick=()=>tab(i);
 $("clear").onclick=()=>{theme="";cards();find();draw()};
 $("tq").oninput=$("only").onchange=cards;globalThis.onhashchange=jump;cards();find();draw();past();tab(0);jump();
@@ -377,7 +393,7 @@ def write_page(docs, summary, relations, end, history=None, cache={}):
     terms = {t: list(s) for t, s in THEMES.items()}
     for _, r in relations.iterrows():
         terms[r["題材"]].append(r["詞"])
-    data = {"history": history or {}, "end": str(end), "seeds": THEMES, "terms": terms,
+    data = {"history": history or {}, "end": str(end), "time": dt.datetime.now(TW).strftime("%m/%d %H:%M"), "seeds": THEMES, "terms": terms,
             "summary": summary.fillna("").to_dict("records"),
             "new": new_words(docs, end, cache),
             "docs": docs[pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=14)].groupby(["day", "src"]).head(60)
@@ -388,7 +404,7 @@ def write_page(docs, summary, relations, end, history=None, cache={}):
         (BASE / name).write_text(page, encoding="utf-8")
 
 def main():
-    end = dt.datetime.now(TW).date() - dt.timedelta(days=1)  # 只算完整的一天
+    end = dt.datetime.now(TW).date()  # 含今天（未滿一天會按比例換算）
     start = end - dt.timedelta(days=DAYS - 1)
     db = open_db()
     for name, job in (("PTT", lambda: crawl_ptt(db, start)), ("新聞", lambda: crawl_news(db, start, end))):
