@@ -97,7 +97,7 @@ def crawl_news(db, start, end):
     day = start
     while day <= end:
         for theme, seeds in THEMES.items():
-            key = f"news|{theme}|{day}"
+            key = f"news|{theme}|{day}" + (f"|{','.join(seeds)}" if theme in EDITED else "")
             if day < end - dt.timedelta(days=1) and db.execute("SELECT 1 FROM done WHERE key=?", (key,)).fetchone():
                 continue
             q = f"({' OR '.join(seeds)}) 台股 after:{day - dt.timedelta(days=1)} before:{day + dt.timedelta(days=1)}"
@@ -266,14 +266,164 @@ def analyze(docs, index, trend_fn=trends, cache=None):
     return (pd.DataFrame(summary).sort_values("熱度", ascending=False).round(2),
             pd.DataFrame(relations).round(2), pd.DataFrame(series).round(2))
 
+WATCH = ["CoWoS", "液冷", "台積電", "川普"]  # 要追蹤關聯的特定詞彙，可自行增減
+
+def dedupe(docs):
+    """排除複製訊息：網址、標點、引言不計；內容相同或八成以上相似只留最早一篇（同來源、3天內）"""
+    def clean(t):
+        t = "\n".join(l for l in t.split("\n") if not l.startswith((":", "※", ">")))
+        t = re.sub(r"https?://\S+|Re:|Fw:|\[[^\]]{1,4}\]", "", t)
+        return re.sub(r"\W+", "", t).lower()[:1000]
+    docs = docs.sort_values("day", kind="stable")
+    exact, buckets, keep = set(), {}, []
+    for i, src, day, text in zip(docs.index, docs.src, pd.to_datetime(docs.day), docs.text):
+        c = clean(text)
+        grams = {c[j:j + 8] for j in range(0, max(1, len(c) - 7))}
+        keys = [(src, h) for h in sorted(map(hash, grams))[:6]]
+        dup = (src, c) in exact or (len(c) >= 30 and any(
+            (day - d).days <= 3 and len(grams & g) / len(grams | g) >= 0.8
+            for k in keys for d, g in buckets.get(k, [])))
+        if dup: continue
+        if c: exact.add((src, c))
+        for k in keys: buckets.setdefault(k, []).append((day, grams))
+        keep.append(i)
+    return docs.loc[keep].reset_index(drop=True)
+
+SKIP_NAMES = {"全新", "大量", "世界", "第一", "統一", "中工", "大同", "聯合", "全台", "動力", "創新", "智能", "中美", "大成", "正新"}
+STOCK_APIS = ["https://openapi.twse.com.tw/v1/opendata/t187ap03_L",
+              "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O"]
+
+def stock_list(db):
+    """上市櫃公司清單（不含 ETF）；抓不到就用上次的"""
+    db.execute("CREATE TABLE IF NOT EXISTS stocks(code TEXT PRIMARY KEY, name TEXT)")
+    for url in STOCK_APIS:
+        try:
+            for r in get(url).json():
+                code = r.get("公司代號") or r.get("SecuritiesCompanyCode")
+                name = r.get("公司簡稱") or r.get("CompanyAbbreviation")
+                if code and name:
+                    db.execute("INSERT OR REPLACE INTO stocks VALUES(?,?)", (code.strip(), name.strip()))
+        except Exception as e:
+            print("股票清單讀取失敗:", type(e).__name__)
+    db.commit()
+    return dict(db.execute("SELECT code, name FROM stocks"))
+
+def hot_stocks(docs, end, stocks):
+    """每篇每檔只算一次；比對股名、(代號)、[標的] 後的代號"""
+    recent = pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=RECENT)
+    rows = []
+    for code, name in stocks.items():
+        pat = rf"[(（]{code}(?:-TW)?[)）]|\[標的\]\s*{code}(?!\d)"
+        if len(name) >= 2 and name not in SKIP_NAMES: pat += "|" + re.escape(name)
+        hit = docs.text.str.contains(pat, regex=True)
+        now = int((hit & recent).sum())
+        if now:
+            before = (hit & ~recent).sum() / (DAYS - RECENT)
+            rows.append([code, name, now, int(hit.sum()), round(float((now / RECENT + 1) / (before + 1)), 2)])
+    return sorted(rows, key=lambda r: (-r[2], -r[3]))[:30]
+
+def watch_relations(db, docs, end, cache):
+    """特定詞彙的關聯詞（NPMI），每天記錄一次"""
+    db.execute("CREATE TABLE IF NOT EXISTS rel(day TEXT, term TEXT, word TEXT, score REAL, PRIMARY KEY(day, term, word))")
+    toks = [set(cache[k].split()) if (k := hashlib.md5(t[:3000].encode()).hexdigest()) in cache else tokenize(t[:3000])
+            for t in docs.text]
+    count = {}
+    for t in toks:
+        for w in t: count[w] = count.get(w, 0) + 1
+    out = {}
+    for term in WATCH:
+        hits = [t for t, x in zip(toks, docs.text) if term.lower() in x.lower()]
+        co = {}
+        for t in hits:
+            for w in t:
+                if w.lower() != term.lower(): co[w] = co.get(w, 0) + 1
+        top = sorted(((npmi(len(toks), len(hits), count[w], c), w, c) for w, c in co.items()), reverse=True)[:8]
+        old = {r[0] for r in db.execute("SELECT word FROM rel WHERE term=? AND day<? AND day>=?",
+                                        (term, str(end), str(end - dt.timedelta(days=7))))}
+        out[term] = [[w, round(float(v), 2), c, bool(old) and w not in old] for v, w, c in top if v > 0]
+        db.execute("DELETE FROM rel WHERE day=? AND term=?", (str(end), term))
+        db.executemany("INSERT INTO rel VALUES(?,?,?,?)", [(str(end), term, r[0], r[1]) for r in out[term]])
+    db.execute("DELETE FROM rel WHERE day < ?", (str(end - dt.timedelta(days=365)),))
+    db.commit()
+    return out
+
+ALIASES, EDITED, BAD_LINES = {}, set(), []
+
+def load_words(path=None):
+    """讀取 words.txt：追蹤 / 同義 / 排除 / 題材，不用改程式"""
+    path = path or BASE / "words.txt"
+    if not path.exists(): return
+    for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"): continue
+        kind, _, body = line.replace("：", ":").replace("＝", "=").replace("，", ",").partition(":")
+        kind, body = kind.strip(), body.strip()
+        key, _, val = body.partition("=")
+        key, vals = key.strip(), [v.strip() for v in val.split(",") if v.strip()]
+        if kind == "追蹤" and body:
+            if body not in WATCH: WATCH.append(body)
+        elif kind == "排除" and body: STOP.add(body)
+        elif kind == "同義" and key and vals:
+            for v in vals: ALIASES[v] = key
+        elif kind == "題材" and key and vals:
+            THEMES[key] = list(dict.fromkeys(THEMES.get(key, []) + vals)); EDITED.add(key)
+        else: BAD_LINES.append(n)
+
+def apply_aliases(text):
+    for alias, main_word in ALIASES.items():
+        # 先比對正式名稱，避免「台積電」被換成「台積電電」
+        text = re.sub(f"{re.escape(main_word)}|{re.escape(alias)}", lambda m: main_word, text)
+    return text
+
+def health(docs, index, stocks, removed):
+    """系統健康度與詞彙健康度"""
+    system = []
+    for src, label in (("ptt", "PTT"), ("news", "新聞")):
+        d = docs[docs.src == src]
+        missing = int((~index.isin(pd.to_datetime(d.day))).sum())
+        last = d.day.max() if len(d) else "無"
+        ok = len(d) > 0 and missing <= 2 and pd.Timestamp(last) >= index[-1] - pd.Timedelta(days=1)
+        system.append([label, f"{len(d)} 篇，缺 {missing} 天，最新 {last}", ok])
+    system.append(["股票清單", f"{stocks} 家", stocks > 1000])
+    system.append(["Google Trends", "本次中斷" if trends_off else "未回報錯誤", not trends_off])
+    system.append(["複製訊息", f"排除 {removed} 篇", True])
+    if BAD_LINES: system.append(["words.txt", f"第 {BAD_LINES} 行看不懂", False])
+    words = []
+    low = docs.text.str.lower()
+    for group, terms in list(THEMES.items()) + [("追蹤詞", WATCH)]:
+        for w in terms:
+            n = int(low.str.contains(w.lower(), regex=False).sum())
+            state = "失效" if n == 0 else "偏少" if n < MIN_CO else "太廣" if n > len(docs) * 0.2 else "健康"
+            words.append([group, w, n, state])
+    return {"system": system, "words": words}
+
+def spread(docs, end, relations, stocks):
+    """新聞面擴散：各題材關聯詞與個股在近14天何時出現、提及幾篇"""
+    d = docs[docs.src == "news"]
+    days = [str(x.date()) for x in pd.date_range(end=end, periods=14)]
+    d = d[d.day.astype(str).str[:10].isin(days)]
+    out = {}
+    for theme, seeds in THEMES.items():
+        hit = d[d.text.str.contains("|".join(map(re.escape, seeds)), case=False, regex=True)]
+        words = [] if relations.empty else relations[relations["題材"] == theme]["詞"].tolist()
+        nodes = []
+        for name, kind in [(w, "詞") for w in words] + [(n, "股") for n in stocks.values() if len(n) >= 2 and n not in SKIP_NAMES]:
+            if any(name == n[0] for n in nodes): continue
+            m = hit[hit.text.str.contains(name, regex=False)]
+            if len(m) < 2: continue
+            per = m.day.astype(str).str[:10].value_counts()
+            nodes.append([name, kind, [int(per.get(x, 0)) for x in days]])
+        out[theme] = sorted(nodes, key=lambda n: -sum(n[2]))[:10]
+    return {"days": days, "themes": out}
+
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>台股題材熱度計</title><style>
 :root{color-scheme:light dark;--bg:#f7f9fb;--fg:#17222d;--sub:#617080;--line:#d8dfe6;--hot:#d7263d;--warm:#e98a15;--cool:#8c9bab;--act:#1769aa}
 @media(prefers-color-scheme:dark){:root{--bg:#111a23;--fg:#e8eef3;--sub:#9baaba;--line:#2c3a48;--act:#6db7ee}}
 body{font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:720px;margin:auto;padding:0 12px 32px}
 h2{font-size:18px;margin:12px 0 4px}h3{font-size:15px;margin:20px 0 6px}small{color:var(--sub)}a{color:var(--act)}mark{background:#fd3;color:#000}
-nav{position:sticky;top:0;background:var(--bg);display:flex;border-bottom:1px solid var(--line);z-index:1}
-nav button{flex:1;border:0;border-bottom:3px solid transparent;background:none;color:var(--sub);padding:11px 0;font-size:15px}
+nav{position:sticky;top:0;background:var(--bg);display:flex;overflow-x:auto;border-bottom:1px solid var(--line);z-index:1}
+nav button{flex:1 0 auto;min-width:44px;border:0;border-bottom:3px solid transparent;background:none;color:var(--sub);padding:11px 0;font-size:15px}
 nav button[aria-selected=true]{color:var(--fg);border-color:var(--act);font-weight:700}
 input,select,button{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:6px 8px;margin:3px 2px}
 select option{color:#000}#tq,#q{width:100%;box-sizing:border-box;margin:10px 0 4px}
@@ -284,7 +434,7 @@ select option{color:#000}#tq,#q{width:100%;box-sizing:border-box;margin:10px 0 4
 .熱門 .bar i{background:var(--hot)}.升溫 .bar i{background:var(--warm)}.熱門 b:last-child{color:var(--hot)}
 .more{padding:4px 0 6px 40px;font-size:13px}li{margin:8px 0}ul{padding-left:18px}#map th:first-child{position:sticky;left:0;background:var(--bg);text-align:left}
 </style><h2>台股題材熱度 <small id="time"></small></h2>
-<nav role="tablist"><button id="t0">排行</button><button id="t1">走勢</button><button id="t2">查找</button><button id="t3">收藏</button></nav>
+<nav role="tablist"><button id="t0">排行</button><button id="t1">走勢</button><button id="t2">查找</button><button id="t3">收藏</button><button id="t4">個股</button><button id="t5">健康</button><button id="t6">擴散</button><button id="t7">編輯</button></nav>
 <section id="p0"><input id="tq" placeholder="查找題材或關係詞"><label><input type="checkbox" id="only">只看標記</label>
 <small>　倍數＝近期討論量 ÷ 平常，點一列看詳情</small><div id="cards"></div></section>
 <section id="p1" hidden><select id="range"><option value="14">14天</option><option value="30">30天</option><option value="90">90天</option><option value="365">1年</option></select><button id="csv">下載 CSV</button>
@@ -293,7 +443,18 @@ select option{color:#000}#tq,#q{width:100%;box-sizing:border-box;margin:10px 0 4
 <section id="p2" hidden><input id="q" placeholder="關鍵字，空格＝同時符合"><select id="src"><option value="">全部來源</option><option value="ptt">PTT</option><option value="news">新聞</option></select>
 <select id="days"><option value="14">近14天</option><option value="7">近7天</option><option value="3">近3天</option></select><button id="clear">清除題材篩選</button>
 <div id="info"></div><ul id="list"></ul></section>
-<section id="p3" hidden><h3>新熱詞候選</h3><small>點詞查文章，☆ 保留</small><div id="new"></div><h3>保留的熱詞</h3><div id="kept"></div></section>
+<section id="p3" hidden><h3>標記的題材</h3><div id="fav"></div><h3>保留的熱詞</h3>
+<input id="nw" placeholder="輸入要收藏的詞"><button id="add">加入</button><div id="kept"></div>
+<h3>詞彙關聯紀錄</h3><div id="watch"></div><h3>新熱詞候選</h3><small>☆ 加入收藏，★ 已收藏</small><div id="new"></div></section>
+<section id="p4" hidden><small>近3天提及篇數最多的公司，點名稱查文章</small><div id="stocks"></div></section>
+<section id="p5" hidden><h3>系統健康度</h3><div id="sys"></div><h3>詞彙健康度</h3><small>失效＝30天沒出現，偏少＝低於5篇，太廣＝超過兩成文章都有</small>
+<label><input type="checkbox" id="bad" checked>只看需處理</label><div id="health"></div></section>
+<section id="p6" hidden><select id="nt"></select><input id="ns" type="range" min="0" max="13" value="13" style="width:100%"><button id="play">▶ 播放擴散</button>
+<div id="net"></div><small>只用新聞。圓越大＝累計篇數越多；紅＝近3天才出現；藍＝詞，綠＝個股。線代表與題材同篇出現，不代表因果。</small><div id="nl"></div></section>
+<section id="p7" hidden><h3>新增設定</h3><select id="kind"><option>追蹤</option><option>同義</option><option>排除</option><option>題材</option></select>
+<input id="k" placeholder="詞或題材名稱"><input id="v" placeholder="別名或關鍵詞，逗號分隔（同義、題材用）"><button id="ins">加入</button>
+<h3>words.txt 內容（可直接修改刪除）</h3><textarea id="ed" rows="12" style="width:100%;box-sizing:border-box;background:transparent;color:inherit"></textarea>
+<button id="save">複製並開啟 GitHub</button><button id="undo">還原</button><div id="msg"></div></section>
 <script>
 const D=__DATA__,$=id=>document.getElementById(id);let theme="";
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
@@ -314,7 +475,19 @@ function cards(){const key=($("tq").value||"").toLowerCase();
  if(theme===name){const m=el("div",undefined,"more"),view=el("button","看相關文章");view.onclick=e=>{e.stopPropagation();tab(2)};
   m.append(el("div",r["狀態"]+"，持續 "+r["持續天數"]+" 天，近3天 "+r["近3天提及篇數"]+" 篇"),el("div","關係詞："+(D.terms[name].slice(D.seeds[name].length).join("、")||"無")),view,link("Google 新聞","https://news.google.com/search?hl=zh-TW&gl=TW&ceid=TW:zh-Hant&q="+encodeURIComponent(name+" 台股")),el("span","　"),link("本題材連結","#t="+encodeURIComponent(name)));c.append(m)}
  c.onclick=e=>{if(e.target.tagName==="A")return;theme=theme===name?"":name;cards();find();draw()};return c}));
- $("kept").replaceChildren(...words.map(w=>{const b=el("button",w+" ✕");b.onclick=()=>{toggle(words,"words",w);cards()};const s=el("span");s.append(link(w,"https://www.google.com/search?q="+encodeURIComponent(w+" 台股")),b,el("span","　"));return s}))}
+ const fav=stars.map(n=>{const r=D.summary.find(x=>x["題材"]===n),d=el("div",undefined,"card");
+  const go=el("button",n+(r?"　"+r["熱度"]+" 倍　"+r["狀態"]:"　（已無此題材）"));go.onclick=()=>{theme=D.terms[n]?n:"";tab(0);cards();find();draw()};
+  const x=el("button","移除");x.onclick=()=>{toggle(stars,"stars",n);cards()};d.append(go,x);return d});
+ $("fav").replaceChildren(...(fav.length?fav:[el("small","到排行頁按 ☆ 即可加入")]));
+ const kept=words.map(w=>{const d=el("div",undefined,"card"),low=w.toLowerCase(),hits=D.docs.filter(x=>x.text.toLowerCase().includes(low));
+  const rel=Object.keys(D.terms).map(n=>[n,hits.filter(x=>D.terms[n].some(t=>x.text.toLowerCase().includes(t.toLowerCase()))).length]).filter(r=>r[1]).sort((a,b)=>b[1]-a[1]).slice(0,3);
+  const go=el("button",w+"　"+hits.length+" 篇");go.onclick=()=>search(w);
+  const x=el("button","移除");x.onclick=()=>{toggle(words,"words",w);cards()};
+  d.append(go,x,el("div","常一起出現："+(rel.map(r=>r[0]+"("+r[1]+")").join("、")||"無"),"more"));return d});
+ $("kept").replaceChildren(...(kept.length?kept:[el("small","尚未收藏詞彙")]));
+ D.new.forEach(([w],i)=>{if(newStars[i])newStars[i].textContent=words.includes(w)?"★":"☆"})}
+function search(w){$("q").value=w;theme="";cards();find();tab(2)}
+const newStars=[];
 function past(){const days=Object.keys(D.history).sort(),out=[];
  D.summary.forEach(r=>{const n=r["題材"],hot=days.filter(d=>D.history[d][n]>=2);if(!hot.length)return;
   const peak=Math.max(...hot.map(d=>D.history[d][n]));const li=el("li");
@@ -346,10 +519,46 @@ function draw(){const days=Object.keys(D.history).sort().slice(-$("range").value
 $("range").oninput=draw;
 $("csv").onclick=()=>{const names=D.summary.map(r=>r["題材"]),rows=[["日期",...names],...Object.keys(D.history).sort().map(d=>[d,...names.map(n=>D.history[d][n]??"")])];
  const a=el("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.join(",")).join("\\n")],{type:"text/csv"}));a.download="heat_history.csv";a.click()};
-D.new.forEach(([w,c,r])=>{const b=el("button",w+" "+r+"倍("+c+")");b.onclick=()=>{theme="";$("q").value=w;theme="";cards();find();tab(2)};const k=el("button","☆");k.onclick=()=>{if(!words.includes(w))toggle(words,"words",w);cards()};$("new").append(b,k," ")});
-["q","src","days"].forEach(i=>$(i).oninput=find);function tab(n){for(let i=0;i<4;i++){$("p"+i).hidden=i!==n;$("t"+i).ariaSelected=String(i===n)}}
+D.new.forEach(([w,c,r],i)=>{const b=el("button",w+" "+r+"倍("+c+")");b.onclick=()=>search(w);const k=el("button",words.includes(w)?"★":"☆");k.onclick=()=>{toggle(words,"words",w);cards()};newStars[i]=k;$("new").append(b,k," ")});
+$("add").onclick=()=>{const w=($("nw").value||"").trim();if(w&&!words.includes(w))toggle(words,"words",w);$("nw").value="";cards()};
+$("watch").replaceChildren(...Object.entries(D.watch).map(([t,list])=>{const d=el("div",undefined,"card"),days=D.track[t]||[],top=Math.max(1,...days);
+ const spark=el("span",days.map(v=>v?"▁▂▃▄▅▆▇█"[Math.round(v/top*7)]:"·").join(""));
+ d.append(el("b",t+"　"),spark,el("small","　近3天 "+days.slice(-3).reduce((a,v)=>a+v,0)+" 篇"),el("div",list.map(r=>r[0]+" "+r[1]+(r[3]?"（新）":"")).join("、")||"資料不足","more"));d.onclick=()=>search(t);return d}));
+if(D.repo)$("watch").append(link("編輯 words.txt","https://github.com/"+D.repo+"/edit/main/words.txt"));
+$("sys").replaceChildren(...D.health.system.map(([n,t,ok])=>el("div",(ok?"✅ ":"⚠️ ")+n+"："+t,"card")));
+function showHealth(){const list=D.health.words.filter(w=>!$("bad").checked||w[3]!=="健康");
+ const total=D.health.words.length,good=D.health.words.filter(w=>w[3]==="健康").length;
+ $("health").replaceChildren(el("b","健康率 "+(total?Math.round(good/total*100):0)+"%（"+good+"/"+total+"）"),...list.map(([g,w,n,state])=>el("div",state+"｜"+w+"（"+g+"）"+n+" 篇","card")))}
+$("bad").onchange=showHealth;showHealth();
+$("stocks").replaceChildren(...(D.stocks.length?D.stocks.map(([code,name,now,total,r],i)=>{const d=el("div",undefined,"card"),b=el("button",(i+1)+". "+name+" "+code);b.onclick=()=>search(name);d.append(b,el("small","　近3天 "+now+" 篇｜30天 "+total+" 篇｜"+r+" 倍"));return d}):[el("small","沒有股票資料，請查看執行紀錄")]));
+["q","src","days"].forEach(i=>$(i).oninput=find);function tab(n){for(let i=0;i<8;i++){$("p"+i).hidden=i!==n;$("t"+i).ariaSelected=String(i===n)}}
+const NL=String.fromCharCode(10);
+function net(){const t=$("nt").value,i=Number($("ns").value),days=D.net.days;
+ const nodes=(D.net.themes[t]||[]).map(([n,kind,per])=>({n,kind,sum:per.slice(0,i+1).reduce((a,v)=>a+v,0),first:per.findIndex(v=>v>0),i:0}));
+ const shown=nodes.filter(x=>x.sum>0);let g='';
+ nodes.forEach((x,j)=>{if(!x.sum)return;const a=j/nodes.length*6.283,px=180+125*Math.cos(a),py=170+125*Math.sin(a),r=Math.min(26,7+Math.sqrt(x.sum)*2);
+  const color=x.first>=i-2&&i>=3?"#d7263d":x.kind==="股"?"#2a9d5c":"#1769aa";
+  g+='<line x1="180" y1="170" x2="'+px+'" y2="'+py+'" stroke="#888" stroke-width="'+Math.min(6,1+x.sum/5)+'" opacity=".5"/><circle cx="'+px+'" cy="'+py+'" r="'+r+'" fill="'+color+'" opacity=".8"/><text x="'+px+'" y="'+(py+r+11)+'" text-anchor="middle">'+esc(x.n)+'</text>'});
+ $("net").innerHTML='<b>'+(days[i]||"")+'　已擴散 '+shown.length+' 個節點</b><svg viewBox="0 0 360 350" width="100%" fill="currentColor" font-size="11">'+g+'<circle cx="180" cy="170" r="34" fill="#e98a15"/><text x="180" y="174" text-anchor="middle">'+esc(t)+'</text></svg>';
+ $("nl").replaceChildren(...shown.sort((a,b)=>a.first-b.first).map(x=>{const d=el("div",days[x.first].slice(5)+" 起　"+x.n+"　累計 "+x.sum+" 篇","card");d.onclick=()=>search(x.n);return d}))}
+function esc(v){return String(v).split("&").join("&amp;").split("<").join("&lt;")}
+$("nt").replaceChildren(...D.summary.map(r=>{const o=el("option",r["題材"]);o.value=r["題材"];return o}));$("nt").value=D.summary.length?D.summary[0]["題材"]:"";
+$("nt").onchange=$("ns").oninput=net;let timer;
+$("play").onclick=()=>{clearInterval(timer);$("ns").value=0;net();timer=setInterval(()=>{if(Number($("ns").value)>=13)return clearInterval(timer);$("ns").value=Number($("ns").value)+1;net()},600)};
+net();
+let draft=null;try{draft=localStorage.getItem("draft")}catch(e){}
+$("ed").value=draft===null?D.wordsfile:draft;
+function keep(){try{localStorage.setItem("draft",$("ed").value)}catch(e){}}
+$("ed").oninput=keep;
+$("ins").onclick=()=>{const kind=$("kind").value,k=($("k").value||"").trim(),v=($("v").value||"").trim(),pair=kind==="同義"||kind==="題材";
+ if(!k||(pair&&!v)){$("msg").textContent="欄位沒填完整";return}
+ $("ed").value=$("ed").value.trimEnd()+NL+kind+": "+k+(pair?"="+v:"")+NL;$("k").value=$("v").value="";$("msg").textContent="已加入，尚未儲存到 GitHub";keep()};
+$("undo").onclick=()=>{$("ed").value=D.wordsfile;try{localStorage.removeItem("draft")}catch(e){}};
+$("save").onclick=()=>{const done=()=>{$("msg").textContent="已複製。到 GitHub 全選、貼上、Commit，再按 Run workflow";if(D.repo)window.open("https://github.com/"+D.repo+"/edit/main/words.txt","_blank")};
+ const fail=()=>{$("ed").select();$("msg").textContent="無法自動複製，請手動全選複製"};
+ navigator.clipboard?navigator.clipboard.writeText($("ed").value).then(done,fail):fail()};
 $("time").textContent="更新 "+D.time;
-for(let i=0;i<4;i++)$("t"+i).onclick=()=>tab(i);
+for(let i=0;i<8;i++)$("t"+i).onclick=()=>tab(i);
 $("clear").onclick=()=>{theme="";cards();find();draw()};
 $("tq").oninput=$("only").onchange=cards;globalThis.onhashchange=jump;cards();find();draw();past();tab(0);jump();
 </script>"""
@@ -389,11 +598,14 @@ def update_history(db, series):
         history.setdefault(day, {})[theme] = heat
     return history
 
-def write_page(docs, summary, relations, end, history=None, cache={}):
+def write_page(docs, summary, relations, end, history=None, cache={}, stocks=(), watch=None, checks=None, net=None):
     terms = {t: list(s) for t, s in THEMES.items()}
     for _, r in relations.iterrows():
         terms[r["題材"]].append(r["詞"])
-    data = {"history": history or {}, "end": str(end), "time": dt.datetime.now(TW).strftime("%m/%d %H:%M"), "seeds": THEMES, "terms": terms,
+    data = {"history": history or {}, "health": checks or {"system": [], "words": []}, "repo": os.getenv("GITHUB_REPOSITORY", ""),
+            "track": {t: [int(docs[docs.text.str.contains(t, case=False, regex=False)].day.astype(str).str[:10].eq(str(d.date())).sum())
+                          for d in pd.date_range(end=end, periods=14)] for t in WATCH},
+            "stocks": list(stocks), "net": net or {"days": [], "themes": {}}, "wordsfile": (BASE / "words.txt").read_text(encoding="utf-8-sig") if (BASE / "words.txt").exists() else "", "watch": watch or {}, "end": str(end), "time": dt.datetime.now(TW).strftime("%m/%d %H:%M"), "seeds": THEMES, "terms": terms,
             "summary": summary.fillna("").to_dict("records"),
             "new": new_words(docs, end, cache),
             "docs": docs[pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=14)].groupby(["day", "src"]).head(60)
@@ -406,6 +618,7 @@ def write_page(docs, summary, relations, end, history=None, cache={}):
 def main():
     end = dt.datetime.now(TW).date()  # 含今天（未滿一天會按比例換算）
     start = end - dt.timedelta(days=DAYS - 1)
+    load_words()
     db = open_db()
     for name, job in (("PTT", lambda: crawl_ptt(db, start)), ("新聞", lambda: crawl_news(db, start, end))):
         print("抓取", name, "中…")
@@ -413,11 +626,20 @@ def main():
         except Exception as e: print(f"{name} 抓取失敗: {e}")
     docs = pd.read_sql("SELECT url, src, day, text FROM docs WHERE day BETWEEN ? AND ?", db, params=(str(start), str(end)))
     if docs.empty: raise SystemExit("沒有資料，請檢查網路")
+    before = len(docs)
+    docs = dedupe(docs)
+    removed = before - len(docs)
+    print(f"排除複製訊息 {removed} 篇")
+    docs["text"] = docs.text.map(apply_aliases)
     print(docs.src.value_counts().to_string())
     db.execute("CREATE TABLE IF NOT EXISTS tok(key TEXT PRIMARY KEY, words TEXT)")
     cache = dict(db.execute("SELECT key, words FROM tok"))
     summary, relations, series = analyze(docs, pd.date_range(start, end), cache=cache)
-    write_page(docs, summary, relations, end, update_history(db, series), cache)
+    stocks = stock_list(db)
+    write_page(docs, summary, relations, end, update_history(db, series), cache,
+               hot_stocks(docs, end, stocks), watch_relations(db, docs, end, cache),
+               health(docs, pd.date_range(start, end), len(stocks), removed),
+               spread(docs, end, relations, stocks))
     db.execute("DELETE FROM docs WHERE day < ?", (str(start - dt.timedelta(days=5)),))
     used = {hashlib.md5(t[:3000].encode()).hexdigest() for t in docs.text}
     db.execute("DELETE FROM tok")
