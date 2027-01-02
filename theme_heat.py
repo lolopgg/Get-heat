@@ -38,6 +38,8 @@ THEMES = {  # 題材: 種子詞
 DAYS, RECENT, MIN_CO, MIN_WEIGHT = 30, 3, 5, 0.3
 SOURCE_W = {"ptt": 0.5, "news": 0.3, "trends": 0.2}
 START_HEAT, END_HEAT, END_DAYS = 2.0, 1.2, 3
+HOLIDAY_W = 0.3
+HOLIDAYS = set()  # 可手動加休市日，例如 {"2027-01-01"}
 STOP = set("公司 股票 股價 市場 台股 新聞 今天 目前 表示 投資 大盤 記者 標題 內文 來源 心得 請益 網址 產業 個股 國際 價值 營運 電子 布局 大廠 中心 外國 美國 日本 聊天 頭條 高價 技術 實體 物理 產品量 公股 概念股 模組 營收 獲利 成長 需求 市值 法人 外資 投信 指數".split())
 BASE = Path(__file__).resolve().parent
 TW = dt.timezone(dt.timedelta(hours=8))
@@ -72,7 +74,7 @@ def crawl_ptt(db, start):
             day = dt.datetime.fromtimestamp(int(m[1]), TW).date()
             stamps.append(day)
             link = "https://www.ptt.cc" + a["href"]
-            fresh = day >= dt.datetime.now(TW).date() - dt.timedelta(days=2)
+            fresh = day >= dt.datetime.now(TW).date() - dt.timedelta(days=1)
             if day < start or (not fresh and db.execute("SELECT 1 FROM docs WHERE url=?", (link,)).fetchone()):
                 continue
             try:
@@ -142,11 +144,19 @@ def npmi(n, a, b, ab):
     if ab == n: return 1.0
     return max(0.0, math.log(ab * n / (a * b)) / -math.log(ab / n))
 
-def ratio(series):
-    """近3天平均 ÷ 之前平均（+1 平滑，避免小基數暴衝）"""
-    recent = series.rolling(RECENT).mean()
-    base = series.shift(RECENT).rolling(DAYS - RECENT, min_periods=14).mean()
-    return (recent + 1) / (base + 1)
+def day_weights(docs, index):
+    """週末、指定休市日、或 PTT 發文量不到中位數一半的日子降權"""
+    n = docs[docs.src == "ptt"].groupby("day").size().reindex(index)
+    off = (index.dayofweek >= 5) | index.strftime("%Y-%m-%d").isin(HOLIDAYS) | (n < n.median() * 0.5).to_numpy()
+    return pd.Series(1.0, index=index).mask(off, HOLIDAY_W)
+
+def ratio(series, w):
+    """近3天加權平均 ÷ 之前加權平均；近期多為假日時，結果往 1 收斂"""
+    wv = w.where(series.notna())
+    mean = lambda x, n, mp: (x * wv).rolling(n, min_periods=mp).sum() / wv.rolling(n, min_periods=mp).sum()
+    recent = mean(series, RECENT, RECENT)
+    base = mean(series, DAYS - RECENT, 14).shift(RECENT)
+    return 1 + ((recent + 1) / (base + 1) - 1) * w.rolling(RECENT).mean()
 
 def duration(heat):
     days = cold = 0
@@ -177,12 +187,13 @@ def analyze(docs, index, trend_fn=trends, cache=None):
     try:
         from gensim.models import Word2Vec
         wv = Word2Vec([sorted(t) for t in docs.tok], vector_size=100, window=50,
-                      min_count=MIN_CO, sg=1, epochs=20, seed=1, workers=1).wv
+                      min_count=MIN_CO, sg=1, epochs=8, seed=1, workers=1).wv
     except Exception as e:
         print("詞向量略過:", e); wv = None
     df_count = pd.Series([w for t in docs.tok for w in t]).value_counts()
     vocab = [w for w, c in df_count.items() if c >= MIN_CO]
     n, summary, relations, series = len(docs), [], [], {}
+    weights = day_weights(docs, index)
     postings = {}  # 詞 -> 出現的文章編號，避免每個詞都掃一遍全部文章
     for i, toks in enumerate(docs.tok):
         for w in toks: postings.setdefault(w, []).append(i)
@@ -225,10 +236,10 @@ def analyze(docs, index, trend_fn=trends, cache=None):
             m = docs.src == src
             if not m.any(): continue
             have = index.isin(docs[m].day)  # 整天沒資料＝抓取缺漏
-            parts = [ratio(docs[m & h].groupby("day").size().reindex(index, fill_value=0).where(have)) * w for _, w, h in terms]
+            parts = [ratio(docs[m & h].groupby("day").size().reindex(index, fill_value=0).where(have), weights) * w for _, w, h in terms]
             heat[src] = sum(parts) / sum(w for _, w, _ in terms)
         if tr is not None and seeds[0] in tr:
-            heat["trends"] = ratio(tr[seeds[0]])
+            heat["trends"] = ratio(tr[seeds[0]], weights)
         total = (sum(v.fillna(0) * SOURCE_W[s] for s, v in heat.items())
                  / sum(v.notna() * SOURCE_W[s] for s, v in heat.items()))
         series[theme] = total
@@ -242,34 +253,66 @@ def analyze(docs, index, trend_fn=trends, cache=None):
 
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>台股題材熱度計</title><style>
-:root{color-scheme:light dark}body{font-family:sans-serif;max-width:760px;margin:auto;padding:12px}
-input,select{font-size:16px;padding:8px;margin:0 4px 8px 0;max-width:100%}
-.card{border:1px solid #8886;border-left:6px solid #999;border-radius:8px;padding:10px;margin:8px 0;cursor:pointer}
-.熱門{border-left-color:#e33;background:#e3333318}.升溫{border-left-color:#f90;background:#ff990018}
-.on{outline:2px solid #38f}mark{background:#fd3;color:#000}small{opacity:.7}li{margin:8px 0}a{color:#38f}
-</style><h2>台股題材熱度 __END__</h2><div id="cards"></div>
-<h3>熱力圖與走勢</h3><select id="range"><option value="14">14天</option><option value="30">30天</option><option value="90">90天</option><option value="365">1年</option></select><button id="csv">下載 CSV</button>
-<div style="overflow-x:auto"><table id="map" style="border-collapse:collapse;font-size:12px;white-space:nowrap"></table></div>
-<small>顏色越紅越熱，點題材名看走勢。虛線＝熱門門檻 2 倍。</small><div id="chart"></div><h3>新熱詞候選（點一下查找）</h3><div id="new"></div><h3>資料查找</h3><input id="q" placeholder="關鍵字，空格＝同時符合"><select id="src"><option value="">全部來源</option><option value="ptt">PTT</option><option value="news">新聞</option></select>
-<select id="days"><option value="14">近14天</option><option value="7">近7天</option><option value="3">近3天</option></select>
-<div id="info"></div><ul id="list"></ul>
+:root{color-scheme:light dark;--bg:#f7f9fb;--fg:#17222d;--sub:#617080;--line:#d8dfe6;--hot:#d7263d;--warm:#e98a15;--cool:#8c9bab;--act:#1769aa}
+@media(prefers-color-scheme:dark){:root{--bg:#111a23;--fg:#e8eef3;--sub:#9baaba;--line:#2c3a48;--act:#6db7ee}}
+body{font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:720px;margin:auto;padding:0 12px 32px}
+h2{font-size:18px;margin:12px 0 4px}h3{font-size:15px;margin:20px 0 6px}small{color:var(--sub)}a{color:var(--act)}mark{background:#fd3;color:#000}
+nav{position:sticky;top:0;background:var(--bg);display:flex;border-bottom:1px solid var(--line);z-index:1}
+nav button{flex:1;border:0;border-bottom:3px solid transparent;background:none;color:var(--sub);padding:11px 0;font-size:15px}
+nav button[aria-selected=true]{color:var(--fg);border-color:var(--act);font-weight:700}
+input,select,button{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:6px 8px;margin:3px 2px}
+select option{color:#000}#tq,#q{width:100%;box-sizing:border-box;margin:10px 0 4px}
+.card{border-bottom:1px solid var(--line);padding:6px 0;cursor:pointer}
+.row{display:grid;grid-template-columns:34px 7.2em 1fr 3.4em;align-items:center;gap:6px}
+.row button{border:0;padding:4px;margin:0}.row b:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.bar{height:8px;background:var(--line)}.bar i{display:block;height:100%;background:var(--cool)}
+.熱門 .bar i{background:var(--hot)}.升溫 .bar i{background:var(--warm)}.熱門 b:last-child{color:var(--hot)}
+.more{padding:4px 0 6px 40px;font-size:13px}li{margin:8px 0}ul{padding-left:18px}#map th:first-child{position:sticky;left:0;background:var(--bg);text-align:left}
+</style><h2>台股題材熱度 <small>__END__</small></h2>
+<nav role="tablist"><button id="t0">排行</button><button id="t1">走勢</button><button id="t2">查找</button><button id="t3">收藏</button></nav>
+<section id="p0"><input id="tq" placeholder="查找題材或關係詞"><label><input type="checkbox" id="only">只看標記</label>
+<small>　倍數＝近期討論量 ÷ 平常，點一列看詳情</small><div id="cards"></div></section>
+<section id="p1" hidden><select id="range"><option value="14">14天</option><option value="30">30天</option><option value="90">90天</option><option value="365">1年</option></select><button id="csv">下載 CSV</button>
+<div id="chart"></div><h3>熱力圖</h3><div style="overflow-x:auto"><table id="map" style="border-collapse:collapse;font-size:12px;white-space:nowrap"></table></div>
+<h3>歷史熱門題材</h3><ul id="past"></ul></section>
+<section id="p2" hidden><input id="q" placeholder="關鍵字，空格＝同時符合"><select id="src"><option value="">全部來源</option><option value="ptt">PTT</option><option value="news">新聞</option></select>
+<select id="days"><option value="14">近14天</option><option value="7">近7天</option><option value="3">近3天</option></select><button id="clear">清除題材篩選</button>
+<div id="info"></div><ul id="list"></ul></section>
+<section id="p3" hidden><h3>新熱詞候選</h3><small>點詞查文章，☆ 保留</small><div id="new"></div><h3>保留的熱詞</h3><div id="kept"></div></section>
 <script>
 const D=__DATA__,$=id=>document.getElementById(id);let theme="";
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function mark(node,text,words){if(!words.length){node.textContent=text;return}
  const re=new RegExp("("+words.map(w=>w.replace(/[.*+?^${}()|[\\]\\\\]/g,"\\\\$&")).join("|")+")","gi");
  text.split(re).forEach((p,i)=>node.append(i%2?el("mark",p):p))}
-function cards(){$("cards").replaceChildren(...D.summary.map(r=>{const name=r["題材"];
- const c=el("div",undefined,"card "+r["狀態"]+(theme===name?" on":""));
- c.append(el("b",name+"　"+r["熱度"]+" 倍　"+r["狀態"]),el("br"),
- el("small","持續 "+r["持續天數"]+" 天｜近3天 "+r["近3天提及篇數"]+" 篇｜關係詞："+(D.terms[name].slice(D.seeds[name].length).join("、")||"無")));
- c.onclick=()=>{theme=theme===name?"":name;cards();find();draw()};return c}))}
+function load(k){try{return JSON.parse(localStorage.getItem(k))||[]}catch(e){return[]}}
+let stars=load("stars"),words=load("words");
+function toggle(list,key,v){const i=list.indexOf(v);i<0?list.push(v):list.splice(i,1);try{localStorage.setItem(key,JSON.stringify(list))}catch(e){}}
+function link(text,href){const a=el("a",text);a.href=href;if(href[0]!=="#"){a.target="_blank";a.rel="noopener"}return a}
+function cards(){const key=($("tq").value||"").toLowerCase();
+ const rows=D.summary.filter(r=>{const n=r["題材"];return(!$("only").checked||stars.includes(n))&&(!key||[n,...D.terms[n]].join(" ").toLowerCase().includes(key))})
+  .sort((a,b)=>stars.includes(b["題材"])-stars.includes(a["題材"]));
+ $("cards").replaceChildren(...rows.map(r=>{const name=r["題材"],c=el("div",undefined,"card "+r["狀態"]),row=el("div",undefined,"row");
+ const star=el("button",stars.includes(name)?"★":"☆");star.onclick=e=>{e.stopPropagation();toggle(stars,"stars",name);cards()};
+ const bar=el("div",undefined,"bar"),fill=el("i");fill.setAttribute&&fill.setAttribute("style","width:"+Math.min(100,(r["熱度"]||0)/3*100)+"%");bar.append(fill);
+ row.append(star,el("b",name),bar,el("b",r["熱度"]===""?"–":Number(r["熱度"]).toFixed(2)));c.append(row);
+ if(theme===name){const m=el("div",undefined,"more"),view=el("button","看相關文章");view.onclick=e=>{e.stopPropagation();tab(2)};
+  m.append(el("div",r["狀態"]+"，持續 "+r["持續天數"]+" 天，近3天 "+r["近3天提及篇數"]+" 篇"),el("div","關係詞："+(D.terms[name].slice(D.seeds[name].length).join("、")||"無")),view,link("Google 新聞","https://news.google.com/search?hl=zh-TW&gl=TW&ceid=TW:zh-Hant&q="+encodeURIComponent(name+" 台股")),el("span","　"),link("本題材連結","#t="+encodeURIComponent(name)));c.append(m)}
+ c.onclick=e=>{if(e.target.tagName==="A")return;theme=theme===name?"":name;cards();find();draw()};return c}));
+ $("kept").replaceChildren(...words.map(w=>{const b=el("button",w+" ✕");b.onclick=()=>{toggle(words,"words",w);cards()};const s=el("span");s.append(link(w,"https://www.google.com/search?q="+encodeURIComponent(w+" 台股")),b,el("span","　"));return s}))}
+function past(){const days=Object.keys(D.history).sort(),out=[];
+ D.summary.forEach(r=>{const n=r["題材"],hot=days.filter(d=>D.history[d][n]>=2);if(!hot.length)return;
+  const peak=Math.max(...hot.map(d=>D.history[d][n]));const li=el("li");
+  li.append(link(n,"#t="+encodeURIComponent(n)),el("small","　熱門 "+hot.length+" 天｜"+hot[0]+" ～ "+hot.at(-1)+"｜最高 "+peak+" 倍　"),
+  link("當時新聞","https://www.google.com/search?tbm=nws&q="+encodeURIComponent(n+" 台股 after:"+hot[0]+" before:"+hot.at(-1))));out.push(li)});
+ $("past").replaceChildren(...(out.length?out:[el("li","尚無紀錄")]))}
+function jump(){const h=(globalThis.location&&location.hash)||"";if(h.startsWith("#t=")){const n=decodeURIComponent(h.slice(3));if(D.terms[n]){theme=n;cards();find();draw()}}}
 function find(){const keys=$("q").value.toLowerCase().split(/\\s+/).filter(Boolean),terms=theme?D.terms[theme]:[];
  const since=new Date(new Date(D.end)-($("days").value-1)*864e5).toISOString().slice(0,10);
  const hits=D.docs.filter(d=>{const t=d.text.toLowerCase();return d.day>=since&&(!$("src").value||d.src===$("src").value)
   &&keys.every(k=>t.includes(k))&&(!terms.length||terms.some(w=>t.includes(w.toLowerCase())))});
- $("info").textContent=(theme?"題材："+theme+"｜":"")+"找到 "+hits.length+" 篇，顯示最新 100 篇";
- $("list").replaceChildren(...hits.slice(0,100).map(d=>{const li=el("li"),a=el("a"),words=[...keys,...terms];
+ $("info").textContent=(theme?"題材："+theme+"｜":"")+"找到 "+hits.length+" 篇，顯示最新 40 篇";
+ $("list").replaceChildren(...hits.slice(0,40).map(d=>{const li=el("li"),a=el("a"),words=[...keys,...terms];
   const title=d.text.split("\\n")[0];mark(a,title,words);
   a.href=/^https?:/.test(d.url)?d.url:"https://www.google.com/search?q="+encodeURIComponent(title);a.target="_blank";a.rel="noopener";
   li.append(el("small",d.day+" "+d.src+" "),a);
@@ -288,13 +331,17 @@ function draw(){const days=Object.keys(D.history).sort().slice(-$("range").value
 $("range").oninput=draw;
 $("csv").onclick=()=>{const names=D.summary.map(r=>r["題材"]),rows=[["日期",...names],...Object.keys(D.history).sort().map(d=>[d,...names.map(n=>D.history[d][n]??"")])];
  const a=el("a");a.href=URL.createObjectURL(new Blob(["\ufeff"+rows.map(r=>r.join(",")).join("\\n")],{type:"text/csv"}));a.download="heat_history.csv";a.click()};
-D.new.forEach(([w,c,r])=>{const b=el("button",w+" "+r+"倍("+c+")");b.onclick=()=>{theme="";$("q").value=w;cards();find()};$("new").append(b," ")});
-["q","src","days"].forEach(i=>$(i).oninput=find);cards();find();draw();
+D.new.forEach(([w,c,r])=>{const b=el("button",w+" "+r+"倍("+c+")");b.onclick=()=>{theme="";$("q").value=w;theme="";cards();find();tab(2)};const k=el("button","☆");k.onclick=()=>{if(!words.includes(w))toggle(words,"words",w);cards()};$("new").append(b,k," ")});
+["q","src","days"].forEach(i=>$(i).oninput=find);function tab(n){for(let i=0;i<4;i++){$("p"+i).hidden=i!==n;$("t"+i).ariaSelected=String(i===n)}}
+for(let i=0;i<4;i++)$("t"+i).onclick=()=>tab(i);
+$("clear").onclick=()=>{theme="";cards();find();draw()};
+$("tq").oninput=$("only").onchange=cards;globalThis.onhashchange=jump;cards();find();draw();past();tab(0);jump();
 </script>"""
 
-def new_words(docs, end):
+def new_words(docs, end, cache={}):
     """不在現有題材內、近3天提及暴增的詞"""
-    d = docs.assign(tok=docs.text.str[:300].map(tokenize), new=pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=RECENT))
+    get_tok = lambda t: set(cache[k].split()) if (k := hashlib.md5(t[:3000].encode()).hexdigest()) in cache else tokenize(t[:300])
+    d = docs.assign(tok=docs.text.map(get_tok), new=pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=RECENT))
     known = {w.lower() for v in THEMES.values() for w in v}
     count = lambda x: pd.Series([w for t in x.tok for w in t], dtype=str).value_counts()
     now, old = count(d[d.new]), count(d[~d.new])
@@ -326,15 +373,15 @@ def update_history(db, series):
         history.setdefault(day, {})[theme] = heat
     return history
 
-def write_page(docs, summary, relations, end, history=None):
+def write_page(docs, summary, relations, end, history=None, cache={}):
     terms = {t: list(s) for t, s in THEMES.items()}
     for _, r in relations.iterrows():
         terms[r["題材"]].append(r["詞"])
     data = {"history": history or {}, "end": str(end), "seeds": THEMES, "terms": terms,
             "summary": summary.fillna("").to_dict("records"),
-            "new": new_words(docs, end),
-            "docs": docs[pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=14)].groupby(["day", "src"]).head(150)
-                    .assign(text=lambda d: d.text.str[:1500]).sort_values("day", ascending=False).to_dict("records")}
+            "new": new_words(docs, end, cache),
+            "docs": docs[pd.to_datetime(docs.day) > pd.Timestamp(end) - pd.Timedelta(days=14)].groupby(["day", "src"]).head(60)
+                    .assign(text=lambda d: d.text.str[:1500].str.strip()).sort_values("day", ascending=False).to_dict("records")}
     blob = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
     page = PAGE.replace("__END__", str(end)).replace("__DATA__", blob)
     for name in (f"report_{end}.html", "latest.html"):
@@ -354,7 +401,7 @@ def main():
     db.execute("CREATE TABLE IF NOT EXISTS tok(key TEXT PRIMARY KEY, words TEXT)")
     cache = dict(db.execute("SELECT key, words FROM tok"))
     summary, relations, series = analyze(docs, pd.date_range(start, end), cache=cache)
-    write_page(docs, summary, relations, end, update_history(db, series))
+    write_page(docs, summary, relations, end, update_history(db, series), cache)
     db.execute("DELETE FROM docs WHERE day < ?", (str(start - dt.timedelta(days=5)),))
     used = {hashlib.md5(t[:3000].encode()).hexdigest() for t in docs.text}
     db.execute("DELETE FROM tok")
